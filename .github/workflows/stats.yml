@@ -1,0 +1,115 @@
+name: Update stats
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  stats:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate stats.svg
+        env:
+          GH_TOKEN: ${{ secrets.STATS_TOKEN || github.token }}
+          GH_USER: ${{ github.repository_owner }}
+        run: |
+          mkdir -p out
+          python3 - <<'PY'
+          import os, json, urllib.request, datetime as dt
+
+          user = os.environ["GH_USER"]
+          token = os.environ["GH_TOKEN"]
+
+          def q(query):
+              req = urllib.request.Request(
+                  "https://api.github.com/graphql",
+                  json.dumps({"query": query}).encode(),
+                  {"Authorization": "Bearer " + token, "User-Agent": "profile-stats", "Content-Type": "application/json"},
+              )
+              d = json.load(urllib.request.urlopen(req))
+              if "errors" in d:
+                  raise SystemExit(str(d["errors"]))
+              return d["data"]["user"]
+
+          now = dt.datetime.now(dt.timezone.utc)
+          first_year = int(q('{ user(login:"%s"){ createdAt } }' % user)["createdAt"][:4])
+
+          days = {}
+          total = commits = 0
+          for y in range(first_year, now.year + 1):
+              f = "%d-01-01T00:00:00Z" % y
+              t = now.strftime("%Y-%m-%dT%H:%M:%SZ") if y == now.year else "%d-12-31T23:59:59Z" % y
+              c = q('{ user(login:"%s"){ contributionsCollection(from:"%s",to:"%s"){ totalCommitContributions contributionCalendar{ totalContributions weeks{ contributionDays{ date contributionCount } } } } } }' % (user, f, t))["contributionsCollection"]
+              commits += c["totalCommitContributions"]
+              total += c["contributionCalendar"]["totalContributions"]
+              for w in c["contributionCalendar"]["weeks"]:
+                  for d in w["contributionDays"]:
+                      days[dt.date.fromisoformat(d["date"])] = d["contributionCount"]
+
+          one = dt.timedelta(days=1)
+          today = now.date()
+          at = lambda d: days.get(d, 0)
+
+          current = 0
+          d = today if at(today) > 0 else today - one
+          while at(d) > 0:
+              current += 1
+              d -= one
+
+          longest = run = 0
+          if days:
+              d, end = min(days), max(days)
+              while d <= end:
+                  run = run + 1 if at(d) > 0 else 0
+                  longest = max(longest, run)
+                  d += one
+
+          WEEKS = 40
+          weekly = [sum(at(today - dt.timedelta(days=7 * (WEEKS - 1 - i) + (6 - k))) for k in range(7)) for i in range(WEEKS)]
+          mx = max(1, max(weekly))
+
+          def unit(n): return "Day" if n == 1 else "Days"
+          F = "font-family=\"-apple-system,'Segoe UI',Helvetica,Arial,sans-serif\""
+          big = format(total, ",")
+
+          s = []
+          s.append('<svg xmlns="http://www.w3.org/2000/svg" width="800" height="274" viewBox="0 0 800 274" role="img" aria-label="%s Contributions, %s Commits, %d %s Current Streak, %d %s Longest Streak">' % (big, format(commits, ","), current, unit(current), longest, unit(longest)))
+          s.append('<rect x=".5" y=".5" width="799" height="273" rx="16" fill="#0d1117" stroke="#30363d"/>')
+          s.append('<rect x="32" y="32" width="736" height="124" rx="20" fill="#6d28d9"/>')
+          s.append('<text x="58" y="66" %s font-size="13" font-weight="600" fill="#c4b5fd">All Time</text>' % F)
+          s.append('<text x="56" y="124" %s font-size="56" font-weight="800" letter-spacing="-2" fill="#fff">%s</text>' % (F, big))
+          s.append('<text x="%d" y="124" %s font-size="18" font-weight="600" fill="#ddd6fe">Contributions</text>' % (56 + len(big) * 30 + 10, F))
+          for i, w in enumerate(weekly):
+              h = 4 + round(76 * w / mx)
+              s.append('<rect x="%d" y="%d" width="6" height="%d" rx="3" fill="#ddd6fe" fill-opacity="%.2f"/>' % (440 + i * 8, 138 - h, h, 0.4 + 0.6 * w / mx))
+
+          def tile(x, value, u, label):
+              span = '<tspan font-size="14" font-weight="600" dx="5" fill="#7d8590">%s</tspan>' % u if u else ""
+              s.append('<rect x="%d" y="172" width="236" height="70" rx="20" fill="#161b22" stroke="#21262d"/>' % x)
+              s.append('<text x="%d" y="208" %s font-size="26" font-weight="800" fill="#e6edf3">%s%s</text>' % (x + 24, F, value, span))
+              s.append('<text x="%d" y="229" %s font-size="13" fill="#7d8590">%s</text>' % (x + 24, F, label))
+
+          tile(32, format(commits, ","), "", "Commits")
+          tile(282, str(current), unit(current), "Current Streak")
+          tile(532, str(longest), unit(longest), "Longest Streak")
+          s.append("</svg>")
+
+          open("out/stats.svg", "w", encoding="utf-8").write("\n".join(s) + "\n")
+          print("stats written")
+          PY
+      - name: Publish to stats branch
+        env:
+          PUSH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          git init -q -b stats
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add stats.svg
+          git commit -q -m "Update stats"
+          git remote add origin "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push -f origin stats
