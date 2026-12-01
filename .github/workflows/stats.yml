@@ -113,3 +113,5 @@ jobs:
           git commit -q -m "Update stats"
           git remote add origin "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push -f origin stats
+
+# refresh
